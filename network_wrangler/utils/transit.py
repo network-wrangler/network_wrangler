@@ -1366,6 +1366,28 @@ def _shape_deviation_by_leg(
     return leg_deviation_df
 
 
+def _leg_method_record(
+    row: pd.Series, first_stop_row: int, method: str, corridor_width: float = np.nan
+) -> dict:
+    """Describe how one bus leg was routed, for the leg_routing_method QA column.
+
+    Args:
+        row: the leg's row of bus_stop_links_gdf
+        first_stop_row: position of the leg's first stop point in the routed shape points
+        method: one of the leg_routing_method values in `route_shapes_between_stops()`
+        corridor_width: corridor width used, for legs routed along their shape
+    """
+    return {
+        "first_stop_row": first_stop_row,
+        "shape_id": row["shape_id"],
+        "stop_sequence": row["stop_sequence"],
+        "stop_name": row["stop_name"],
+        "next_stop_name": row["next_stop_name"],
+        "leg_routing_method": method,
+        "leg_corridor_width": corridor_width,
+    }
+
+
 def route_shapes_between_stops(  # noqa: PLR0912, PLR0915
     bus_stop_links_gdf: gpd.GeoDataFrame,
     feed_tables: dict[str, pd.DataFrame],
@@ -1406,8 +1428,30 @@ def route_shapes_between_stops(  # noqa: PLR0912, PLR0915
 
       Both are in miles when crs_units is 'feet' and kilometers when 'meters'. They are null
       on other rows, on legs with no path, and on shapes that are not routed here.
+    - Each stop point that starts a leg, routed or not, also gets two columns describing how
+      the leg was routed:
+        - leg_routing_method, one of:
+            - shape_guided: along the original shape, within `SHAPE_CORRIDOR_FEET` /
+              `SHAPE_CORRIDOR_METERS` of it
+            - shape_guided_widened: along the original shape, after widening the corridor
+              because it held no path (see `MAX_SHAPE_CORRIDOR_FEET` /
+              `MAX_SHAPE_CORRIDOR_METERS`)
+            - shortest_path_off_shape: no path within the widest corridor, so the path
+              closest to the shape was chosen among the shortest paths. These legs may leave
+              the shape and are worth reviewing.
+            - shortest_path_no_shape: no usable shape for the leg (fewer than two points,
+              zero length, or a stop node without a location), chosen the same way
+            - same_node: both stops are on the same roadway node
+            - stop_not_in_bus_graph: a stop's node is not in the bus network (usually a poor
+              stop match); the leg is a straight A->B connection
+            - no_path: there is no bus path between the stops; the leg is a straight A->B
+              connection
+        - leg_corridor_width: the corridor width used, in crs_units, for shape_guided and
+          shape_guided_widened legs; null otherwise
+
       Where consecutive stops map to the same node they share one stop point, which holds
-      the values of the later leg.
+      the values of the later leg. So same_node appears only where it is a shape's last leg,
+      but every leg is counted by method in the log.
 
     Args:
         bus_stop_links_gdf: GeoDataFrame of bus stop pairs, required columns:
@@ -1436,7 +1480,7 @@ def route_shapes_between_stops(  # noqa: PLR0912, PLR0915
 
     Notes:
         - Uses NetworkX for routing
-        - Logs how many legs were routed along their shape and how many were not
+        - Logs the number of legs by leg_routing_method
         - Intermediate nodes between stops are added as shape points
         - Original shape geometry is replaced with routed paths
     """
@@ -1493,9 +1537,8 @@ def route_shapes_between_stops(  # noqa: PLR0912, PLR0915
         if crs_units == "feet"
         else DefaultConfig.TRANSIT.SHAPE_CORRIDOR_METERS
     )
-    # legs routed along their shape, by corridor width used, and legs that could not be
-    shape_guided_corridors: list[float] = []
-    not_shape_guided: list[dict] = []
+    # how each leg was routed, for the leg_routing_method and leg_corridor_width QA columns
+    leg_methods: list[dict] = []
     # original shape points per shape_id; feed_tables["shapes"] is not modified until
     # routing is complete
     shape_points_index = _shape_points_index(feed_tables["shapes"])
@@ -1537,6 +1580,13 @@ def route_shapes_between_stops(  # noqa: PLR0912, PLR0915
                 }
             )
 
+            leg_methods.append(
+                _leg_method_record(
+                    row,
+                    len(bus_node_sequence) - (current_shape_pt_sequence != 1),
+                    "stop_not_in_bus_graph",
+                )
+            )
             # Add simple A->B path to bus_node_sequence (in correct order)
             path = [row["A"], row["B"]]
             if current_shape_pt_sequence != 1:
@@ -1568,72 +1618,67 @@ def route_shapes_between_stops(  # noqa: PLR0912, PLR0915
             continue
 
         try:
-            # Find shortest path with optional shape-aware selection
-            use_shape_aware_routing = True  # Could be made a parameter
+            # Get original shape points between these stops for comparison
+            original_shape_points = get_original_shape_points_between_stops(
+                feed_tables,
+                row["shape_id"],
+                row["stop_sequence"],
+                row["stop_sequence"] + 1,
+                trace_shape_ids is not None and current_shape_id in trace_shape_ids,
+                shape_points_index=shape_points_index,
+            )
 
-            if use_shape_aware_routing:
-                # Get original shape points between these stops for comparison
-                original_shape_points = get_original_shape_points_between_stops(
-                    feed_tables,
-                    row["shape_id"],
-                    row["stop_sequence"],
-                    row["stop_sequence"] + 1,
-                    trace_shape_ids is not None and current_shape_id in trace_shape_ids,
-                    shape_points_index=shape_points_index,
+            # Route along the original shape where there is one to follow
+            guided_path, corridor_used = find_shape_guided_path(
+                G_bus,
+                row["A"],
+                row["B"],
+                original_shape_points,
+                shape_guide_index,
+                crs_units,
+                trace_shape_ids is not None and current_shape_id in trace_shape_ids,
+            )
+            corridor_width = np.nan
+            if guided_path is not None and corridor_used is not None:
+                path = guided_path
+                corridor_width = corridor_used
+                routing_method = (
+                    "shape_guided_widened" if corridor_used > base_corridor else "shape_guided"
                 )
-
-                # Route along the original shape where there is one to follow
-                guided_path, corridor_used = find_shape_guided_path(
+            else:
+                # No usable shape, or no path near it: choose among the shortest paths
+                path = find_shape_aware_shortest_path(
                     G_bus,
                     row["A"],
                     row["B"],
                     original_shape_points,
-                    shape_guide_index,
-                    crs_units,
+                    roadway_net,
+                    DefaultConfig.TRANSIT.SHAPE_DISTANCE_TOLERANCE,
                     trace_shape_ids is not None and current_shape_id in trace_shape_ids,
+                    node_coords=node_coords,
+                    candidate_cache=candidate_cache,
                 )
-                if guided_path is not None and corridor_used is not None:
-                    path = guided_path
-                    shape_guided_corridors.append(corridor_used)
+                if row["A"] == row["B"]:
+                    routing_method = "same_node"
+                elif corridor_used is not None:
+                    routing_method = "shortest_path_off_shape"
                 else:
-                    # No usable shape, or no path near it: choose among the shortest paths
-                    path = find_shape_aware_shortest_path(
-                        G_bus,
-                        row["A"],
-                        row["B"],
-                        original_shape_points,
-                        roadway_net,
-                        DefaultConfig.TRANSIT.SHAPE_DISTANCE_TOLERANCE,
-                        trace_shape_ids is not None and current_shape_id in trace_shape_ids,
-                        node_coords=node_coords,
-                        candidate_cache=candidate_cache,
-                    )
-                    not_shape_guided.append(
-                        {
-                            "shape_id": row["shape_id"],
-                            "stop_sequence": row["stop_sequence"],
-                            "stop_name": row["stop_name"],
-                            "next_stop_name": row["next_stop_name"],
-                            "reason": "no path near shape"
-                            if corridor_used is not None
-                            else "no usable shape",
-                        }
-                    )
-                # the leg's first stop is the first point of a shape's first leg; after that
-                # it is the last point added by the previous leg
-                first_stop_row = len(bus_node_sequence) - (current_shape_pt_sequence != 1)
-                routed_legs.append(
-                    {
-                        "shape_id": row["shape_id"],
-                        "stop_sequence": row["stop_sequence"],
-                        "shape_points": original_shape_points,
-                        "path": path,
-                        "first_stop_row": first_stop_row,
-                    }
-                )
-            else:
-                # Standard shortest path
-                path = nx.shortest_path(G_bus, row["A"], row["B"], weight="distance")
+                    routing_method = "shortest_path_no_shape"
+            # the leg's first stop is the first point of a shape's first leg; after that
+            # it is the last point added by the previous leg
+            first_stop_row = len(bus_node_sequence) - (current_shape_pt_sequence != 1)
+            leg_methods.append(
+                _leg_method_record(row, first_stop_row, routing_method, corridor_width)
+            )
+            routed_legs.append(
+                {
+                    "shape_id": row["shape_id"],
+                    "stop_sequence": row["stop_sequence"],
+                    "shape_points": original_shape_points,
+                    "path": path,
+                    "first_stop_row": first_stop_row,
+                }
+            )
 
             if trace_shape_ids and current_shape_id in trace_shape_ids:
                 WranglerLogger.debug(
@@ -1685,6 +1730,13 @@ def route_shapes_between_stops(  # noqa: PLR0912, PLR0915
                 }
             )
 
+            leg_methods.append(
+                _leg_method_record(
+                    row,
+                    len(bus_node_sequence) - (current_shape_pt_sequence != 1),
+                    "no_path",
+                )
+            )
             # Add simple A->B path to bus_node_sequence (in correct order)
             path = [row["A"], row["B"]]
             if current_shape_pt_sequence != 1:
@@ -1728,6 +1780,13 @@ def route_shapes_between_stops(  # noqa: PLR0912, PLR0915
                 }
             )
 
+            leg_methods.append(
+                _leg_method_record(
+                    row,
+                    len(bus_node_sequence) - (current_shape_pt_sequence != 1),
+                    "stop_not_in_bus_graph",
+                )
+            )
             # Add simple A->B path to bus_node_sequence (in correct order)
             path = [row["A"], row["B"]]
             if current_shape_pt_sequence != 1:
@@ -1842,19 +1901,18 @@ def route_shapes_between_stops(  # noqa: PLR0912, PLR0915
             "shape_model_node_id",
         ]
     ]
-    n_widened = sum(corridor > base_corridor for corridor in shape_guided_corridors)
-    WranglerLogger.info(
-        f"Routed {len(shape_guided_corridors):,} bus legs along their original shape "
-        f"({n_widened:,} needed a corridor wider than {base_corridor:g} {crs_units}); "
-        f"{len(not_shape_guided):,} legs used the shortest-path method instead"
-    )
-    if not_shape_guided:
-        not_shape_guided_df = pd.DataFrame(not_shape_guided)
+    if leg_methods:
+        leg_methods_df = pd.DataFrame(leg_methods)
         WranglerLogger.info(
-            f"Legs not routed along their shape, by reason:\n"
-            f"{not_shape_guided_df['reason'].value_counts()}"
+            f"Bus legs by leg_routing_method (shape_guided uses a corridor of "
+            f"{base_corridor:g} {crs_units}):\n"
+            f"{leg_methods_df['leg_routing_method'].value_counts()}"
         )
-        WranglerLogger.debug(f"Legs not routed along their shape:\n{not_shape_guided_df}")
+        not_guided = ~leg_methods_df["leg_routing_method"].str.startswith("shape_guided")
+        WranglerLogger.debug(
+            f"Legs not routed along their shape:\n"
+            f"{leg_methods_df.loc[not_guided].drop(columns='first_stop_row')}"
+        )
 
     # QA: compare each routed leg with its original shape; set on the leg's first stop point.
     # Set by row position, not stop_sequence, so it does not depend on the stop labels above.
@@ -1865,6 +1923,18 @@ def route_shapes_between_stops(  # noqa: PLR0912, PLR0915
         bus_node_sequence_df.loc[first_stop_rows, qa_column] = leg_deviation_df[
             qa_column
         ].to_numpy(dtype=float)
+    # Every leg, including those with no path, gets its routing method. Where legs share a
+    # stop point (consecutive stops on the same node), the later leg's values are kept.
+    leg_method_by_row = {leg["first_stop_row"]: leg for leg in leg_methods}
+    method_rows = list(leg_method_by_row)
+    bus_node_sequence_df["leg_routing_method"] = None
+    bus_node_sequence_df["leg_corridor_width"] = np.nan
+    bus_node_sequence_df.loc[method_rows, "leg_routing_method"] = [
+        leg_method_by_row[r]["leg_routing_method"] for r in method_rows
+    ]
+    bus_node_sequence_df.loc[method_rows, "leg_corridor_width"] = [
+        leg_method_by_row[r]["leg_corridor_width"] for r in method_rows
+    ]
     # get agency_id, route_short_name, agency_name from existing feed_tables['shapes']
     bus_node_sequence_df = pd.merge(
         left=bus_node_sequence_df,
@@ -3540,50 +3610,50 @@ def create_feed_from_gtfs_model(  # noqa: PLR0912, PLR0915
 
     **Step 1: Prepare roadway network**
 
-    - Convert roadway_net.nodes_df to GeoDataFrame if needed
-    - Create Point geometries from X, Y coordinates
-    - Set CRS to LAT_LON_CRS (EPSG:4326)
-    - Modifies roadway_net.nodes_df in place
+    - Convert `roadway_net.nodes_df` to GeoDataFrame if needed
+    - Create Point geometries from `X`, `Y` coordinates
+    - Set CRS to `LAT_LON_CRS` (EPSG:4326)
+    - Modifies `roadway_net.nodes_df` in place
 
     **Step 2: Copy GTFS tables to feed_tables dictionary**
 
-    - Copy routes, trips, agencies, stops, stop_times, shapes from gtfs_model
-    - Convert stops to GeoDataFrame with Point geometries from stop_lon/stop_lat
-    - Creates feed_tables dict for all subsequent operations
+    - Copy `routes`, `trips`, `agencies`, `stops`, `stop_times`, `shapes` from `gtfs_model`
+    - Convert `stops` to GeoDataFrame with Point geometries from `stop_lon`/`stop_lat`
+    - Creates `feed_tables` dict for all subsequent operations
 
     **Step 3: Enrich stops with route/agency metadata**
 
     - Calls: [`add_additional_data_to_stops()`][network_wrangler.utils.transit.add_additional_data_to_stops]
-    - Joins route and agency information to each stop via stop_times and trips
-    - Adds columns: agency_ids, agency_names, route_ids, route_names, route_types,
-      shape_ids, is_parent, is_bus_stop
-    - Modifies feed_tables['stops'] in place
+    - Joins route and agency information to each stop via `stop_times` and `trips`
+    - Adds columns: `agency_ids`, `agency_names`, `route_ids`, `route_names`, `route_types`,
+      `shape_ids`, `is_parent`, `is_bus_stop`
+    - Modifies `feed_tables['stops']` in place
 
     **Step 4: Create frequency-based schedules from timetables**
 
     - Calls: [`create_feed_frequencies()`][network_wrangler.models.gtfs.converters.create_feed_frequencies]
     - Converts GTFS trip-based schedules to frequency-based representation
-    - Groups trips by stop pattern (shape_id) and time period
+    - Groups trips by stop pattern (`shape_id`) and time period
     - Calculates headways using specified method (uniform/mean/median)
-    - Creates one representative trip per shape_id
-    - Creates feed_tables['frequencies'] table
-    - Modifies: feed_tables['stop_times'] (adds departure_minutes),
-      feed_tables['trips'] (one row per shape_id)
+    - Creates one representative trip per `shape_id`
+    - Creates `feed_tables['frequencies']` table
+    - Modifies: `feed_tables['stop_times']` (adds `departure_minutes`),
+      `feed_tables['trips']` (one row per `shape_id`)
 
     **Step 5: Match stops to shape points and enrich shapes**
 
     - Calls: [`add_additional_data_to_shapes()`][network_wrangler.utils.transit.add_additional_data_to_shapes]
-    - For each shape_id, processes stops in sequence order
+    - For each `shape_id`, processes stops in sequence order
     - For each stop:
         - Match: Find nearest existing shape point within threshold (forward-only search)
         - Insert: If no match, create new shape point at stop location
     - Uses local minimum matching to handle routes that double back
-    - Renumbers shape_pt_sequence if duplicates or non-integers detected
-    - Writes debug_shapes.geojson with stop matching information
+    - Renumbers `shape_pt_sequence` if duplicates or non-integers detected
+    - Writes `debug_shapes.geojson` with stop matching information
     - Calls helpers: `_match_stop_to_shape_points()`, `_insert_stop_into_shape()`,
       `_align_shape_with_stops()`, `_write_debug_shapes()`
-    - Modifies feed_tables['shapes']: adds stop_id, stop_name, stop_sequence,
-      match_distance_{crs_units}, poor_match
+    - Modifies `feed_tables['shapes']`: adds `stop_id`, `stop_name`, `stop_sequence`,
+      `match_distance_{crs_units}`, `poor_match`
 
     **Step 6: Match bus stops to roadway nodes**
 
@@ -3591,48 +3661,48 @@ def create_feed_from_gtfs_model(  # noqa: PLR0912, PLR0915
     - Gets bus modal graph from roadway network (bus-accessible nodes only)
     - For each bus stop:
         - Finds K nearest bus-accessible nodes using BallTree spatial index
-        - If use_name_matching=True: scores by distance + name compatibility
-          (combined_score = 0.1 * normalized_dist + 0.9 * (1 - name_score))
-        - Selects best match within max_distance threshold
-    - If name matching enabled: marks stops with combined_score > 0.9 as poor_match:
-        - Sets poor_match = True (does not update location yet)
-        - Keeps model_node_id as nearest bus-accessible node (for connector links)
+        - If `use_name_matching=True`: scores by distance + name compatibility
+          (`combined_score = 0.1 * normalized_dist + 0.9 * (1 - name_score)`)
+        - Selects best match within `max_distance` threshold
+    - If name matching enabled: marks stops with `combined_score > 0.9` as `poor_match`:
+        - Sets `poor_match = True` (does not update location yet)
+        - Keeps `model_node_id` as nearest bus-accessible node (for connector links)
         - These stops will be added to network in step 6a
-    - If name matching disabled: poor_match = False for all stops
-    - Updates stop locations to matched node positions (except poor_match stops)
-    - Modifies feed_tables['stops']: adds model_node_id, match_distance_{crs_units},
-      close_match, poor_match (always added, but only True when name matching enabled),
-      node_link_names, name_match_score, normalized_dist, combined_score
-    - Modifies feed_tables['shapes']: updates bus stop shape points to node locations,
-      adds poor_match flag
-    - Modifies roadway_net.nodes_df: adds bus_access column
+    - If name matching disabled: `poor_match = False` for all stops
+    - Updates stop locations to matched node positions (except `poor_match` stops)
+    - Modifies `feed_tables['stops']`: adds `model_node_id`, `match_distance_{crs_units}`,
+      `close_match`, `poor_match` (always added, but only `True` when name matching enabled),
+      `node_link_names`, `name_match_score`, `normalized_dist`, `combined_score`
+    - Modifies `feed_tables['shapes']`: updates bus stop shape points to node locations,
+      adds `poor_match` flag
+    - Modifies `roadway_net.nodes_df`: adds `bus_access` column
 
     **Step 6a: Add unmatched bus stops to network**
 
     - Calls: [`add_unmatched_bus_stops_to_network()`][network_wrangler.utils.transit.add_unmatched_bus_stops_to_network]
-    - Identifies unmatched bus stops (poor_match=True)
-    - Clusters nearby stops using DBSCAN (max_distance threshold)
+    - Identifies unmatched bus stops (`poor_match=True`)
+    - Clusters nearby stops using DBSCAN (`max_distance` threshold)
     - Creates new roadway nodes at cluster centroids
     - One node per cluster for grouped transit stations
-    - Updates feed_tables['stops'] with new node IDs
-    - Modifies roadway_net.nodes_df: adds new transit stop nodes with is_transit_stop_node flag
+    - Updates `feed_tables['stops']` with new node IDs
+    - Modifies `roadway_net.nodes_df`: adds new transit stop nodes with `is_transit_stop_node` flag
 
     **Step 7: Add rail/ferry stations and links to roadway network**
 
     - Calls: [`add_stations_and_links_to_roadway_network()`][network_wrangler.utils.transit.add_stations_and_links_to_roadway_network]
-    - For STATION_ROUTE_TYPES (rail, light rail, subway, etc.):
+    - For `STATION_ROUTE_TYPES` (rail, light rail, subway, etc.):
         - Creates new nodes for each station
         - Adds dedicated transit links between consecutive stations
         - Links follow original GTFS shape geometry
-    - For BUS/TROLLEYBUS routes:
-        - Creates bus_stop_links_gdf with consecutive stop pairs (A->B)
-        - Includes route metadata (route_id, trip_id, direction_id, etc.)
+    - For `BUS`/`TROLLEYBUS` routes:
+        - Creates `bus_stop_links_gdf` with consecutive stop pairs (`A`->`B`)
+        - Includes route metadata (`route_id`, `trip_id`, `direction_id`, etc.)
         - No new nodes/links added yet (handled in next step)
-    - Returns station_id_to_model_node_id_dict and bus_stop_links_gdf
-    - Modifies roadway_net.nodes_df: adds station nodes
-    - Modifies roadway_net.links_df: adds station-to-station links
-    - Modifies feed_tables['stops']: updates station stops with new model_node_ids
-    - Modifies feed_tables['shapes']: removes intermediate shape points for station routes,
+    - Returns `station_id_to_model_node_id_dict` and `bus_stop_links_gdf`
+    - Modifies `roadway_net.nodes_df`: adds station nodes
+    - Modifies `roadway_net.links_df`: adds station-to-station links
+    - Modifies `feed_tables['stops']`: updates station stops with new `model_node_id`s
+    - Modifies `feed_tables['shapes']`: removes intermediate shape points for station routes,
       keeps only station stop points
 
     **Step 7a: Create connector links for unmatched bus stops**
@@ -3640,80 +3710,85 @@ def create_feed_from_gtfs_model(  # noqa: PLR0912, PLR0915
     - Calls: [`create_connector_links_for_poor_match_stops()`][network_wrangler.utils.transit.create_connector_links_for_poor_match_stops]
     - Creates bidirectional bus-only links between:
         - New transit stop nodes (from step 6a) to their nearest bus-accessible node
-    - Links marked with ref="unmatched_bus_stop"
+    - Links marked with `ref="unmatched_bus_stop"`
     - Enables routing through these previously unmatched stops
-    - Modifies roadway_net.links_df: adds connector links
-    - Modifies roadway_net.shapes: adds link geometries
+    - Modifies `roadway_net.links_df`: adds connector links
+    - Modifies `roadway_net.shapes`: adds link geometries
 
     **Step 8: Route bus services through road network**
 
     - Calls: [`route_shapes_between_stops()`][network_wrangler.utils.transit.route_shapes_between_stops]
     - Gets bus modal graph (DiGraph for pathfinding)
-    - For each consecutive bus stop pair (A->B):
-        - Check: If either node not in bus graph (e.g., poor_match):
-            - Add direct A->B connection to bus_node_sequence
-            - Add to no_path_sequence for special handling
+    - For each consecutive bus stop pair (`A`->`B`):
+        - Check: If either node not in bus graph (e.g., `poor_match`):
+            - Add direct `A`->`B` connection to `bus_node_sequence`
+            - Add to `no_path_sequence` for special handling
             - Skip pathfinding
         - Find path: route along the original shape, within a corridor around it
             - If there is no usable shape or no path near it: choose among the shortest
               paths the one closest to the original shape
         - Create shape points: Add all intermediate nodes in path as shape points
-    - Handles exceptions (NetworkXNoPath, NodeNotFound): adds to no_path_sequence
-    - If errors='raise' and no_path_sequence not empty: raises TransitValidationError
-    - If errors='ignore' and no_path_sequence not empty: calls create_links_for_failed_bus_paths()
-      to create special bus-only links (marked ref="bad_bus_path") for failed routing segments
+    - Handles exceptions (`NetworkXNoPath`, `NodeNotFound`): adds to `no_path_sequence`
+    - If `errors='raise'` and `no_path_sequence` not empty: raises `TransitValidationError`
+    - If `errors='ignore'` and `no_path_sequence` not empty: calls
+      `create_links_for_failed_bus_paths()` to create special bus-only links (marked
+      `ref="bad_bus_path"`) for failed routing segments
     - Calls helpers: `get_original_shape_points_between_stops()`,
       `find_shape_guided_path()`, `find_shape_aware_shortest_path()`
-    - Modifies feed_tables['shapes']: replaces bus route shapes with routed paths
-    - Adds QA columns leg_shape_distance and leg_off_route_distance to feed_tables['shapes'],
-      comparing each routed leg with its original GTFS shape segment
-      through road network, adds shape_model_node_id from roadway
+    - Modifies `feed_tables['shapes']`: replaces bus route shapes with routed paths
+    - Adds QA columns `leg_shape_distance` and `leg_off_route_distance` to
+      `feed_tables['shapes']`, comparing each routed leg with its original GTFS shape segment
+    - Adds QA columns `leg_routing_method` (how each leg was routed: along its shape, by the
+      shortest-path method, or as a straight connection) and `leg_corridor_width`; see
+      [`route_shapes_between_stops()`][network_wrangler.utils.transit.route_shapes_between_stops]
+      for the values
+    - Adds `shape_model_node_id` to `feed_tables['shapes']` from the roadway nodes
 
     **Step 9: Consolidate duplicate stops mapped to same node**
 
-    - Renames stop_id -> stop_id_GTFS (original GTFS IDs)
-    - Renames model_node_id -> stop_id (now uses network node IDs as stop IDs)
+    - Renames `stop_id` -> `stop_id_GTFS` (original GTFS IDs)
+    - Renames `model_node_id` -> `stop_id` (now uses network node IDs as stop IDs)
     - Multiple GTFS stops may map to same network node
-    - Groups by stop_id (model_node_id) and aggregates:
-        - Converts singular fields to lists (stop_id_GTFS, stop_name, etc.)
+    - Groups by `stop_id` (`model_node_id`) and aggregates:
+        - Converts singular fields to lists (`stop_id_GTFS`, `stop_name`, etc.)
         - Takes first geometry/location
         - Merges route/agency lists (flattens and deduplicates)
-    - Creates stop_id_to_model_node_id_dict mapping GTFS stop_id -> model_node_id
-    - Modifies feed_tables['stops']: consolidated rows, one per unique network node
+    - Creates `stop_id_to_model_node_id_dict` mapping GTFS `stop_id` -> `model_node_id`
+    - Modifies `feed_tables['stops']`: consolidated rows, one per unique network node
 
     **Step 10: Update stop references and create Feed object**
 
-    - Updates feed_tables['stop_times']: maps stop_id_GTFS -> stop_id (model_node_id)
-    - Converts stop_times to Wrangler format
+    - Updates `feed_tables['stop_times']`: maps `stop_id_GTFS` -> `stop_id` (`model_node_id`)
+    - Converts `stop_times` to Wrangler format
     - Creates Feed object with all processed tables:
-        - routes, trips, agencies: from GTFS
-        - stops: consolidated by model_node_id with metadata
-        - stop_times: with updated stop_id references
-        - shapes: routed through road network with shape_model_node_id
-        - frequencies: frequency-based schedules by time period
+        - `routes`, `trips`, `agencies`: from GTFS
+        - `stops`: consolidated by `model_node_id` with metadata
+        - `stop_times`: with updated `stop_id` references
+        - `shapes`: routed through road network with `shape_model_node_id`
+        - `frequencies`: frequency-based schedules by time period
     - Returns Feed object ready for network modeling
 
     Args:
         gtfs_model: Source GTFS data model
         roadway_net: Target roadway network for stop mapping
         local_crs: Coordinate system for distance calculations
-        crs_units: Distance units ('feet' or 'meters')
+        crs_units: Distance units (`'feet'` or `'meters'`)
         timeperiods: Time period definitions for frequencies
-            Example: {'EA': ('03:00','06:00'), 'AM': ('06:00','10:00')}
+            Example: `{'EA': ('03:00','06:00'), 'AM': ('06:00','10:00')}`
         frequency_method: How to calculate headways
-            ('uniform_headway', 'mean_headway', or 'median_headway')
+            (`'uniform_headway'`, `'mean_headway'`, or `'median_headway'`)
         default_frequency_for_onetime_route: Default headway in minutes
-            for routes with one trip per period (default: 180)
-        add_stations_and_links: If True, add stations to roadway network
-            (recommended, False not implemented)
-        max_stop_distance: Maximum distance in crs_units for matching bus stops
-            to roadway nodes. If None, uses default MAX_DISTANCE_STOP values
+            for routes with one trip per period (default: `180`)
+        add_stations_and_links: If `True`, add stations to roadway network
+            (recommended, `False` not implemented)
+        max_stop_distance: Maximum distance in `crs_units` for matching bus stops
+            to roadway nodes. If `None`, uses default `MAX_DISTANCE_STOP` values
         trace_shape_ids: Shape IDs for detailed debug logging
-        errors: How to handle routing errors ('raise' or 'ignore')
+        errors: How to handle routing errors (`'raise'` or `'ignore'`)
         default_node_attribute_dict: node attributes to set for new transit nodes.
-            Defaults to None.
+            Defaults to `None`.
         default_link_attribute_dict: link attributes to set for new transit links.
-            Defaults to None.
+            Defaults to `None`.
 
     Returns:
         Feed: Wrangler Feed object with:

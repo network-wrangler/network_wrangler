@@ -282,7 +282,7 @@ class WranglerShapesTable(ShapesTable):
     #   - stop rows: stop_id, stop_name, stop_sequence
     #   - stop matching QA: match_distance_feet, poor_match
     #   - routing QA (see route_shapes_between_stops()): leg_shape_distance,
-    #     leg_off_route_distance
+    #     leg_off_route_distance, leg_routing_method, leg_corridor_width
 
 
 class TripsTable(DataFrameModel):

@@ -1240,3 +1240,102 @@ def test_route_shapes_follows_shape_far_from_shortest_path(monkeypatch):
     routed = _routed_shapes(inputs, monkeypatch, shape_guided=False)
     assert set(routed["shape_model_node_id"]) == set(node_ids[0])
     assert routed["leg_off_route_distance"].dropna().iloc[0] > 0
+
+
+# --------------------------------------------------------------------------------------
+# leg_routing_method and leg_corridor_width QA columns
+# --------------------------------------------------------------------------------------
+
+
+def test_route_shapes_labels_legs_routed_along_shape():
+    """On an unbroken grid every leg is routed along its shape in the starting corridor."""
+    inputs = (grid_roadway_net(20), *grid_bus_feed(20, 3, stop_spacing=4))
+    shapes = _routed_shapes(inputs)
+
+    leg_starts = shapes.loc[shapes["leg_routing_method"].notna()]
+    assert len(leg_starts) == len(inputs[1])
+    assert (leg_starts["leg_routing_method"] == "shape_guided").all()
+    assert (leg_starts["leg_corridor_width"] == DefaultConfig.TRANSIT.SHAPE_CORRIDOR_METERS).all()
+    # set on the same rows as the leg deviation columns
+    pd.testing.assert_index_equal(
+        leg_starts.index, shapes.loc[shapes["leg_shape_distance"].notna()].index
+    )
+
+
+def test_route_shapes_labels_every_leg_routing_method(monkeypatch):
+    """Each way a leg can be routed, or not, gets its own leg_routing_method."""
+    import network_wrangler.utils.transit as transit_module
+
+    n = 20
+    node_ids = np.arange(1, n * n + 1).reshape(n, n)
+    base = DefaultConfig.TRANSIT.SHAPE_CORRIDOR_METERS
+    widest = DefaultConfig.TRANSIT.MAX_SHAPE_CORRIDOR_METERS
+
+    # Two routes, along rows 0 and 19, with stops at columns 0, 4, 8, 12, 16 and 19.
+    # The node at row 19, column 4 has no links, so it is not in the bus network.
+    links_df, nodes_gdf = _grid_dataframes(n)
+    isolated = int(node_ids[19, 4])
+    links_df = links_df.loc[(links_df["A"] != isolated) & (links_df["B"] != isolated)]
+    roadway_net = load_roadway_from_dataframes(links_df, nodes_gdf)
+    pairs_gdf, feed_tables = grid_bus_feed(n, 2, stop_spacing=4)
+    # Route 1's last leg ends at its first stop's node.
+    last_leg = (pairs_gdf["shape_id"] == "shp1") & (pairs_gdf["stop_sequence"] == 5)
+    pairs_gdf.loc[last_leg, "B"] = pairs_gdf.loc[last_leg, "A"]
+    # create_links_for_failed_bus_paths() expects this column, present in real feeds
+    pairs_gdf["num_points"] = 2
+
+    # Route 0: control what routing along the shape finds for each leg, and give leg 4 no
+    # path by the shortest-path method either.
+    def leg_a(stop_sequence):
+        return int(node_ids[0, 4 * (stop_sequence - 1)])
+
+    guided_results = {
+        leg_a(1): "base",
+        leg_a(2): "widened",
+        leg_a(3): (None, widest),
+        leg_a(4): (None, widest),
+        leg_a(5): (None, None),
+    }
+    real_guided = transit_module.find_shape_guided_path
+    real_shortest = transit_module.find_shape_aware_shortest_path
+
+    def guided(G_bus, start_node, end_node, *args, **kwargs):
+        result = guided_results.get(start_node)
+        if result is None:
+            return real_guided(G_bus, start_node, end_node, *args, **kwargs)
+        if isinstance(result, tuple):
+            return result
+        corridor = base if result == "base" else 2 * base
+        return nx.shortest_path(G_bus, start_node, end_node, weight="distance"), corridor
+
+    def shortest(G_bus, start_node, end_node, *args, **kwargs):
+        if start_node == leg_a(4):
+            msg = "no path for this test"
+            raise nx.NetworkXNoPath(msg)
+        return real_shortest(G_bus, start_node, end_node, *args, **kwargs)
+
+    monkeypatch.setattr(transit_module, "find_shape_guided_path", guided)
+    monkeypatch.setattr(transit_module, "find_shape_aware_shortest_path", shortest)
+    shapes = _routed_shapes((roadway_net, pairs_gdf, feed_tables))
+
+    leg_starts = shapes.loc[shapes["leg_routing_method"].notna()]
+    labels = {
+        (row.shape_id, int(row.stop_sequence)): (row.leg_routing_method, row.leg_corridor_width)
+        for row in leg_starts.itertuples()
+    }
+    expected = {
+        ("shp0", 1): ("shape_guided", base),
+        ("shp0", 2): ("shape_guided_widened", 2 * base),
+        ("shp0", 3): ("shortest_path_off_shape", np.nan),
+        ("shp0", 4): ("no_path", np.nan),
+        ("shp0", 5): ("shortest_path_no_shape", np.nan),
+        ("shp1", 1): ("stop_not_in_bus_graph", np.nan),
+        ("shp1", 2): ("stop_not_in_bus_graph", np.nan),
+        ("shp1", 3): ("shape_guided", base),
+        ("shp1", 4): ("shape_guided", base),
+        ("shp1", 5): ("same_node", np.nan),
+    }
+    assert labels.keys() == expected.keys()
+    for leg, (method, width) in expected.items():
+        assert labels[leg][0] == method, leg
+        np.testing.assert_equal(labels[leg][1], width, err_msg=str(leg))

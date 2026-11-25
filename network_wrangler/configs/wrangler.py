@@ -224,6 +224,9 @@ class TransitConfig(ConfigItem):
         SHAPE_CORRIDOR_FEET: Bus legs are routed on roadway nodes within this distance of the
             original GTFS shape, when the local CRS is in feet. Used in
             [`find_shape_guided_path()`][network_wrangler.utils.transit.find_shape_guided_path].
+            Legs routed within it get leg_routing_method `shape_guided`, and legs that need a
+            wider corridor get `shape_guided_widened`; see
+            [`route_shapes_between_stops()`][network_wrangler.utils.transit.route_shapes_between_stops].
         SHAPE_CORRIDOR_METERS: As SHAPE_CORRIDOR_FEET, when the local CRS is in meters.
         MAX_SHAPE_CORRIDOR_FEET: If the corridor holds no path between two stops it is doubled
             until it would exceed this width, when the local CRS is in feet. After that the
