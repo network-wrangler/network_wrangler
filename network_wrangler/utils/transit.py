@@ -8,6 +8,7 @@ import geopandas as gpd
 import networkx as nx
 import numpy as np
 import pandas as pd
+import pyproj
 import shapely
 import shapely.geometry
 
@@ -52,6 +53,7 @@ __all__ = [
     # Re-exported from transit.filter for backwards compatibility
     "filter_transit_by_boundary",
     "find_shape_aware_shortest_path",
+    "find_shape_guided_path",
     "get_original_shape_points_between_stops",
     "match_bus_stops_to_roadway_nodes",
     "route_shapes_between_stops",
@@ -1383,7 +1385,10 @@ def route_shapes_between_stops(  # noqa: PLR0912, PLR0915
     1. Sorts bus stop links by shape_id and stop_sequence
     2. Gets bus modal graph from roadway network
     3. For each consecutive stop pair in each shape:
-       - Finds shortest path through bus network using NetworkX
+       - Finds the path through the bus network that follows the original shape, using
+         `find_shape_guided_path()`
+       - Where the leg has no usable shape, or there is no path near it, chooses among the
+         shortest paths using `find_shape_aware_shortest_path()`
        - Creates shape points for all nodes in the path
        - Preserves stop information at stop nodes
     4. Replaces bus shapes in feed_tables['shapes'] with new routed shapes
@@ -1430,7 +1435,8 @@ def route_shapes_between_stops(  # noqa: PLR0912, PLR0915
             Exception includes no_bus_path_gdf with failed stop sequences.
 
     Notes:
-        - Uses NetworkX shortest_path for routing
+        - Uses NetworkX for routing
+        - Logs how many legs were routed along their shape and how many were not
         - Intermediate nodes between stops are added as shape points
         - Original shape geometry is replaced with routed paths
     """
@@ -1480,6 +1486,16 @@ def route_shapes_between_stops(  # noqa: PLR0912, PLR0915
     node_coords = _node_coords_lookup(roadway_net)
     # candidate paths per (A, B, tolerance), shared by every shape serving that node pair
     candidate_cache: dict = {}
+    # projected bus node locations, to find the nodes near each leg's original shape
+    shape_guide_index = _shape_guide_index(G_bus, roadway_net, local_crs)
+    base_corridor = (
+        DefaultConfig.TRANSIT.SHAPE_CORRIDOR_FEET
+        if crs_units == "feet"
+        else DefaultConfig.TRANSIT.SHAPE_CORRIDOR_METERS
+    )
+    # legs routed along their shape, by corridor width used, and legs that could not be
+    shape_guided_corridors: list[float] = []
+    not_shape_guided: list[dict] = []
     # original shape points per shape_id; feed_tables["shapes"] is not modified until
     # routing is complete
     shape_points_index = _shape_points_index(feed_tables["shapes"])
@@ -1566,17 +1582,43 @@ def route_shapes_between_stops(  # noqa: PLR0912, PLR0915
                     shape_points_index=shape_points_index,
                 )
 
-                path = find_shape_aware_shortest_path(
+                # Route along the original shape where there is one to follow
+                guided_path, corridor_used = find_shape_guided_path(
                     G_bus,
                     row["A"],
                     row["B"],
                     original_shape_points,
-                    roadway_net,
-                    DefaultConfig.TRANSIT.SHAPE_DISTANCE_TOLERANCE,
+                    shape_guide_index,
+                    crs_units,
                     trace_shape_ids is not None and current_shape_id in trace_shape_ids,
-                    node_coords=node_coords,
-                    candidate_cache=candidate_cache,
                 )
+                if guided_path is not None and corridor_used is not None:
+                    path = guided_path
+                    shape_guided_corridors.append(corridor_used)
+                else:
+                    # No usable shape, or no path near it: choose among the shortest paths
+                    path = find_shape_aware_shortest_path(
+                        G_bus,
+                        row["A"],
+                        row["B"],
+                        original_shape_points,
+                        roadway_net,
+                        DefaultConfig.TRANSIT.SHAPE_DISTANCE_TOLERANCE,
+                        trace_shape_ids is not None and current_shape_id in trace_shape_ids,
+                        node_coords=node_coords,
+                        candidate_cache=candidate_cache,
+                    )
+                    not_shape_guided.append(
+                        {
+                            "shape_id": row["shape_id"],
+                            "stop_sequence": row["stop_sequence"],
+                            "stop_name": row["stop_name"],
+                            "next_stop_name": row["next_stop_name"],
+                            "reason": "no path near shape"
+                            if corridor_used is not None
+                            else "no usable shape",
+                        }
+                    )
                 # the leg's first stop is the first point of a shape's first leg; after that
                 # it is the last point added by the previous leg
                 first_stop_row = len(bus_node_sequence) - (current_shape_pt_sequence != 1)
@@ -1800,6 +1842,20 @@ def route_shapes_between_stops(  # noqa: PLR0912, PLR0915
             "shape_model_node_id",
         ]
     ]
+    n_widened = sum(corridor > base_corridor for corridor in shape_guided_corridors)
+    WranglerLogger.info(
+        f"Routed {len(shape_guided_corridors):,} bus legs along their original shape "
+        f"({n_widened:,} needed a corridor wider than {base_corridor:g} {crs_units}); "
+        f"{len(not_shape_guided):,} legs used the shortest-path method instead"
+    )
+    if not_shape_guided:
+        not_shape_guided_df = pd.DataFrame(not_shape_guided)
+        WranglerLogger.info(
+            f"Legs not routed along their shape, by reason:\n"
+            f"{not_shape_guided_df['reason'].value_counts()}"
+        )
+        WranglerLogger.debug(f"Legs not routed along their shape:\n{not_shape_guided_df}")
+
     # QA: compare each routed leg with its original shape; set on the leg's first stop point.
     # Set by row position, not stop_sequence, so it does not depend on the stop labels above.
     leg_deviation_df = _shape_deviation_by_leg(routed_legs, roadway_net, local_crs, crs_units)
@@ -3598,15 +3654,16 @@ def create_feed_from_gtfs_model(  # noqa: PLR0912, PLR0915
             - Add direct A->B connection to bus_node_sequence
             - Add to no_path_sequence for special handling
             - Skip pathfinding
-        - Find path: Use NetworkX shortest path through bus network
-            - Optional: Shape-aware routing (prefers paths close to original shape)
+        - Find path: route along the original shape, within a corridor around it
+            - If there is no usable shape or no path near it: choose among the shortest
+              paths the one closest to the original shape
         - Create shape points: Add all intermediate nodes in path as shape points
     - Handles exceptions (NetworkXNoPath, NodeNotFound): adds to no_path_sequence
     - If errors='raise' and no_path_sequence not empty: raises TransitValidationError
     - If errors='ignore' and no_path_sequence not empty: calls create_links_for_failed_bus_paths()
       to create special bus-only links (marked ref="bad_bus_path") for failed routing segments
     - Calls helpers: `get_original_shape_points_between_stops()`,
-      `find_shape_aware_shortest_path()`
+      `find_shape_guided_path()`, `find_shape_aware_shortest_path()`
     - Modifies feed_tables['shapes']: replaces bus route shapes with routed paths
     - Adds QA columns leg_shape_distance and leg_off_route_distance to feed_tables['shapes'],
       comparing each routed leg with its original GTFS shape segment
@@ -4206,6 +4263,158 @@ def calculate_path_deviation_from_shape(
         if trace:
             WranglerLogger.debug(f"Error calculating path deviation: {e}")
         return float("inf")
+
+
+def _shape_guide_index(G_bus: nx.DiGraph, roadway_net: RoadwayNetwork, local_crs: str) -> dict:
+    """Index the bus graph's nodes by location, for `find_shape_guided_path()`.
+
+    Built once per routing run so each leg only pays for a spatial query around its own shape.
+
+    Args:
+        G_bus: NetworkX DiGraph of bus network
+        roadway_net: RoadwayNetwork whose `nodes_df` has model_node_id, X and Y (lon/lat) columns.
+        local_crs: projected coordinate reference system used to measure distances.
+
+    Returns:
+        Dict with keys:
+            - node_ids: array of the model_node_ids of the bus graph's nodes
+            - points: array of their locations as shapely points in `local_crs`, in the same order
+            - tree: `shapely.STRtree` of `points`
+            - row_of_node: model_node_id to position in `node_ids` and `points`
+            - transformer: `pyproj.Transformer` from lon/lat to `local_crs`
+    """
+    nodes = roadway_net.nodes_df[["model_node_id", "X", "Y"]].drop_duplicates(
+        subset="model_node_id", keep="first"
+    )
+    nodes = nodes.loc[nodes["model_node_id"].isin(list(G_bus.nodes))]
+    transformer = pyproj.Transformer.from_crs(LAT_LON_CRS, local_crs, always_xy=True)
+    x, y = transformer.transform(
+        nodes["X"].to_numpy(dtype=float), nodes["Y"].to_numpy(dtype=float)
+    )
+    node_ids = nodes["model_node_id"].to_numpy()
+    points = shapely.points(x, y)
+    return {
+        "node_ids": node_ids,
+        "points": points,
+        "tree": shapely.STRtree(points),
+        "row_of_node": dict(zip(node_ids.tolist(), range(len(node_ids)), strict=True)),
+        "transformer": transformer,
+    }
+
+
+def find_shape_guided_path(
+    G_bus: nx.DiGraph,
+    start_node: int,
+    end_node: int,
+    original_shape_points: pd.DataFrame,
+    shape_guide_index: dict,
+    crs_units: str,
+    trace: bool = False,
+) -> tuple[list | None, float | None]:
+    """Find the path between two nodes that follows the original GTFS shape.
+
+    The shape decides which paths are considered, rather than ranking paths chosen by
+    distance alone. That matters on long legs, where the bus may run on a road (such as a
+    freeway) that is far from any of the shortest paths. A single shortest-path search is run
+    in which
+
+    1. only nodes within a corridor of the shape, plus the two stop nodes, can be used, and
+    2. each link costs its distance times `1 + d / SHAPE_GUIDE_DISTANCE`, where d is the mean
+       distance of its two end nodes from the shape. Among the roads in the corridor, the
+       ones nearest the shape are preferred.
+
+    The corridor starts at `SHAPE_CORRIDOR_FEET` / `SHAPE_CORRIDOR_METERS`. If it holds no
+    path it is doubled, up to `MAX_SHAPE_CORRIDOR_FEET` / `MAX_SHAPE_CORRIDOR_METERS`.
+
+    Args:
+        G_bus: NetworkX DiGraph of bus network, with edge attribute `distance`
+        start_node: Starting node ID
+        end_node: Ending node ID
+        original_shape_points: DataFrame of original GTFS shape points between the two stops,
+            in order, with shape_pt_lon and shape_pt_lat
+        shape_guide_index: Node location index from `_shape_guide_index()` for the same `G_bus`
+        crs_units: Distance units of the index's coordinate reference system ('feet' or 'meters')
+        trace: Whether to log trace information
+
+    Returns:
+        Tuple of (path as a list of node IDs, corridor width used). The path is None if the
+        leg cannot be routed along its shape and the caller should use another method. The
+        corridor width is then also None if there is no usable shape (fewer than two points,
+        zero length, the two nodes are the same or a node has no location), or the widest
+        corridor tried if no path was found in it.
+    """
+    if crs_units == "feet":
+        corridor = DefaultConfig.TRANSIT.SHAPE_CORRIDOR_FEET
+        max_corridor = DefaultConfig.TRANSIT.MAX_SHAPE_CORRIDOR_FEET
+        guide_distance = DefaultConfig.TRANSIT.SHAPE_GUIDE_DISTANCE_FEET
+    else:
+        corridor = DefaultConfig.TRANSIT.SHAPE_CORRIDOR_METERS
+        max_corridor = DefaultConfig.TRANSIT.MAX_SHAPE_CORRIDOR_METERS
+        guide_distance = DefaultConfig.TRANSIT.SHAPE_GUIDE_DISTANCE_METERS
+
+    row_of_node = shape_guide_index["row_of_node"]
+    if (
+        start_node == end_node
+        or len(original_shape_points) < 2  # noqa: PLR2004
+        or start_node not in row_of_node
+        or end_node not in row_of_node
+    ):
+        return None, None
+    x, y = shape_guide_index["transformer"].transform(
+        original_shape_points["shape_pt_lon"].to_numpy(dtype=float),
+        original_shape_points["shape_pt_lat"].to_numpy(dtype=float),
+    )
+    shape_line = shapely.LineString(np.column_stack([x, y]))
+    if not shape_line.length > 0:  # also catches NaN coordinates
+        return None, None
+
+    node_ids = shape_guide_index["node_ids"]
+    points = shape_guide_index["points"]
+    tree = shape_guide_index["tree"]
+    tried = corridor
+    while corridor <= max_corridor:
+        tried = corridor
+        rows = tree.query(shape_line, predicate="dwithin", distance=corridor)
+        # node -> distance from the shape, for the nodes that can be used
+        near = dict(
+            zip(
+                node_ids[rows].tolist(),
+                shapely.distance(points[rows], shape_line).tolist(),
+                strict=True,
+            )
+        )
+        for stop_node in (start_node, end_node):
+            if stop_node not in near:
+                near[stop_node] = float(
+                    shapely.distance(points[row_of_node[stop_node]], shape_line)
+                )
+
+        def link_cost(u, v, data, near=near):
+            distance_u = near.get(u)
+            distance_v = near.get(v)
+            if distance_u is None or distance_v is None:
+                return None  # link leaves the corridor
+            return data["distance"] * (1.0 + (distance_u + distance_v) / (2.0 * guide_distance))
+
+        try:
+            path = nx.bidirectional_dijkstra(G_bus, start_node, end_node, weight=link_cost)[1]
+        except nx.NetworkXNoPath:
+            corridor *= 2
+            continue
+        if trace:
+            WranglerLogger.debug(
+                f"Shape-guided routing: path of {len(path)} nodes from {start_node} to "
+                f"{end_node} within {corridor:g} {crs_units} of the shape "
+                f"({len(near):,} nodes in corridor)"
+            )
+        return path, corridor
+
+    if trace:
+        WranglerLogger.debug(
+            f"Shape-guided routing: no path from {start_node} to {end_node} within "
+            f"{tried:g} {crs_units} of the shape"
+        )
+    return None, tried
 
 
 def _shape_candidate_paths(

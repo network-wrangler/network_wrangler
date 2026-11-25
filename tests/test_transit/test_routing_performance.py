@@ -47,9 +47,11 @@ from network_wrangler.models.gtfs.types import RouteType
 from network_wrangler.roadway import load_roadway_from_dataframes, load_roadway_from_dir
 from network_wrangler.utils.transit import (
     _shape_deviation_by_leg,
+    _shape_guide_index,
     _shape_points_index,
     calculate_path_deviation_from_shape,
     find_shape_aware_shortest_path,
+    find_shape_guided_path,
     get_original_shape_points_between_stops,
     route_shapes_between_stops,
 )
@@ -939,14 +941,29 @@ def test_path_deviation_matches_reference(grid40):
             assert actual == expected, f"{label} path len {len(path)}: {expected} != {actual}"
 
 
-def _routed_shapes(route_fn_inputs, monkeypatch=None, use_reference=False) -> pd.DataFrame:
+def _routed_shapes(
+    route_fn_inputs, monkeypatch=None, use_reference=False, shape_guided=True
+) -> pd.DataFrame:
+    """Route a feed and return its shapes table.
+
+    Args:
+        route_fn_inputs: tuple of (roadway_net, pairs_gdf, feed_tables).
+        monkeypatch: pytest monkeypatch, needed for use_reference or shape_guided=False.
+        use_reference: choose among shortest paths with the original algorithm.
+        shape_guided: if False, skip routing along the shape so that every leg is routed by
+            choosing among the shortest paths.
+    """
+    import network_wrangler.utils.transit as transit_module
+
     roadway_net, pairs_gdf, feed_tables = route_fn_inputs
     feed_tables = {name: table.copy() for name, table in feed_tables.items()}
     if use_reference:
-        import network_wrangler.utils.transit as transit_module
-
         monkeypatch.setattr(
             transit_module, "find_shape_aware_shortest_path", _reference_shape_aware_path
+        )
+    if not shape_guided:
+        monkeypatch.setattr(
+            transit_module, "find_shape_guided_path", lambda *_args, **_kwargs: (None, None)
         )
     route_shapes_between_stops(
         pairs_gdf.copy(),
@@ -956,26 +973,34 @@ def _routed_shapes(route_fn_inputs, monkeypatch=None, use_reference=False) -> pd
         crs_units=CRS_UNITS,
         errors="ignore",
     )
-    if use_reference:
+    if use_reference or not shape_guided:
         monkeypatch.undo()
     return pd.DataFrame(feed_tables["shapes"]).reset_index(drop=True)
 
 
 @pytest.mark.parametrize(("n", "n_routes", "stop_spacing"), [(20, 5, 4), (30, 6, 10)])
 def test_route_shapes_grid_matches_reference(monkeypatch, n, n_routes, stop_spacing):
-    """End-to-end routed shapes on a grid feed match the original algorithm exactly."""
+    """End-to-end routed shapes on a grid feed match the original algorithm exactly.
+
+    Routing along the shape is switched off, so every leg uses the shortest-path method.
+    """
     roadway_net = grid_roadway_net(n)
     pairs_gdf, feed_tables = grid_bus_feed(n, n_routes, stop_spacing)
     inputs = (roadway_net, pairs_gdf, feed_tables)
-    expected = _routed_shapes(inputs, monkeypatch, use_reference=True)
-    actual = _routed_shapes(inputs)
+    expected = _routed_shapes(inputs, monkeypatch, use_reference=True, shape_guided=False)
+    actual = _routed_shapes(inputs, monkeypatch, shape_guided=False)
     pd.testing.assert_frame_equal(actual, expected)
 
 
 def test_route_shapes_stpaul_matches_reference(monkeypatch, stpaul_routing_case):
-    """End-to-end routed shapes on the St Paul feed match the original algorithm exactly."""
-    expected = _routed_shapes(stpaul_routing_case, monkeypatch, use_reference=True)
-    actual = _routed_shapes(stpaul_routing_case)
+    """End-to-end routed shapes on the St Paul feed match the original algorithm exactly.
+
+    Routing along the shape is switched off, so every leg uses the shortest-path method.
+    """
+    expected = _routed_shapes(
+        stpaul_routing_case, monkeypatch, use_reference=True, shape_guided=False
+    )
+    actual = _routed_shapes(stpaul_routing_case, monkeypatch, shape_guided=False)
     pd.testing.assert_frame_equal(actual, expected)
 
 
@@ -1094,3 +1119,124 @@ def test_route_shapes_labels_each_stop_point_with_its_stop_sequence(stop_spacing
         pd.DataFrame(expected).reset_index(drop=True),
         check_dtype=False,
     )
+
+
+# --------------------------------------------------------------------------------------
+# Routing along the original shape
+# --------------------------------------------------------------------------------------
+# Grid nodes are about 222 m apart north-south and 157 m east-west. The defaults in meters
+# are a 150 m corridor, doubled up to 1,200 m.
+
+
+def _detour_shape(row: int, detour_row: int, from_col: int, to_col: int) -> pd.DataFrame:
+    """Shape between two stops on `row` that runs along `detour_row` in between."""
+    return _shape_points(
+        [
+            (row, from_col),
+            *[(r, from_col) for r in range(row + 1, detour_row + 1)],
+            *[(detour_row, c) for c in range(from_col + 1, to_col + 1)],
+            *[(r, to_col) for r in range(detour_row - 1, row - 1, -1)],
+        ]
+    )
+
+
+def _without_links_across(graph: nx.DiGraph, node_ids, rows, col: int) -> nx.DiGraph:
+    """Copy of the graph with no links between `col` and `col + 1` on the given rows."""
+    cut = graph.copy()
+    for row in rows:
+        a, b = int(node_ids[row, col]), int(node_ids[row, col + 1])
+        cut.remove_edges_from([(a, b), (b, a)])
+    return cut
+
+
+def test_shape_guided_path_follows_shape_far_from_shortest_path(grid40):
+    """A shape that leaves the shortest paths is followed; the shortest-path method misses it."""
+    roadway_net, graph, node_ids = grid40
+    node_a, node_b = int(node_ids[5, 2]), int(node_ids[5, 12])
+    shape_points = _detour_shape(5, 10, 2, 12)  # 10 links direct, 20 along the shape
+    expected = (
+        [int(n) for n in node_ids[5:11, 2]]
+        + [int(n) for n in node_ids[10, 3:13]]
+        + [int(n) for n in node_ids[9:4:-1, 12]]
+    )
+
+    index = _shape_guide_index(graph, roadway_net, LOCAL_CRS)
+    path, corridor = find_shape_guided_path(graph, node_a, node_b, shape_points, index, CRS_UNITS)
+    assert path == expected
+    assert corridor == DefaultConfig.TRANSIT.SHAPE_CORRIDOR_METERS
+
+    shortest_method_path = find_shape_aware_shortest_path(
+        graph, node_a, node_b, shape_points, roadway_net
+    )
+    assert int(node_ids[10, 7]) not in shortest_method_path
+
+
+def test_shape_guided_path_prefers_road_nearest_shape(grid40):
+    """Of two parallel roads inside the corridor, the one nearer the shape is used."""
+    roadway_net, graph, node_ids = grid40
+    node_a, node_b = int(node_ids[5, 2]), int(node_ids[5, 12])
+    # the shape runs just south of row 6; rows 5 and 6 are both within the corridor
+    shape_points = _shape_points([(5, 2), (5.8, 2), (5.8, 12), (5, 12)])
+    index = _shape_guide_index(graph, roadway_net, LOCAL_CRS)
+    path, _ = find_shape_guided_path(graph, node_a, node_b, shape_points, index, CRS_UNITS)
+    assert path == ([node_a] + [int(n) for n in node_ids[6, 2:13]] + [node_b])
+
+
+def test_shape_guided_path_widens_corridor_until_a_path_exists(grid40):
+    """Where the road under the shape is cut, the corridor is doubled to reach a way around."""
+    roadway_net, graph, node_ids = grid40
+    node_a, node_b = int(node_ids[20, 2]), int(node_ids[20, 12])
+    _, _, shape_points = _straight_run(node_ids, 20, 2, 11)
+    index = _shape_guide_index(graph, roadway_net, LOCAL_CRS)
+
+    # rows 19-21 cut: the nearest way around is 2 rows (about 444 m) from the shape
+    cut = _without_links_across(graph, node_ids, range(19, 22), 6)
+    path, corridor = find_shape_guided_path(cut, node_a, node_b, shape_points, index, CRS_UNITS)
+    assert corridor == 4 * DefaultConfig.TRANSIT.SHAPE_CORRIDOR_METERS
+    assert nx.is_path(cut, path)
+    assert (path[0], path[-1]) == (node_a, node_b)
+
+    # rows 14-26 cut: the way around is 7 rows (about 1,550 m) away, beyond the widest corridor
+    cut = _without_links_across(graph, node_ids, range(14, 27), 6)
+    path, corridor = find_shape_guided_path(cut, node_a, node_b, shape_points, index, CRS_UNITS)
+    assert path is None
+    assert corridor == DefaultConfig.TRANSIT.MAX_SHAPE_CORRIDOR_METERS
+
+
+def test_shape_guided_path_needs_a_usable_shape(grid40):
+    """No shape, a single point, a zero-length shape or a single node give no guided path."""
+    roadway_net, graph, node_ids = grid40
+    node_a, node_b = int(node_ids[5, 2]), int(node_ids[5, 12])
+    index = _shape_guide_index(graph, roadway_net, LOCAL_CRS)
+    _, _, shape_points = _straight_run(node_ids, 5, 2, 11)
+    cases = [
+        (node_a, node_b, pd.DataFrame()),
+        (node_a, node_b, shape_points.iloc[:1]),
+        (node_a, node_b, _shape_points([(5, 2), (5, 2)])),
+        (node_a, node_a, shape_points),
+    ]
+    for start, end, points in cases:
+        assert find_shape_guided_path(graph, start, end, points, index, CRS_UNITS) == (None, None)
+
+
+def test_route_shapes_follows_shape_far_from_shortest_path(monkeypatch):
+    """End to end, a leg whose shape leaves the shortest paths is routed along the shape."""
+    n = 20
+    node_ids = np.arange(1, n * n + 1).reshape(n, n)
+    # one route along row 0 with stops only at its ends; move the shape between them to row 3
+    pairs_gdf, feed_tables = grid_bus_feed(n, 1, stop_spacing=n - 1)
+    shapes = feed_tables["shapes"]
+    between_stops = shapes["stop_sequence"].isna()
+    shapes.loc[between_stops, "shape_pt_lat"] += 3 * GRID_DEG
+    shapes.loc[between_stops, "shape_model_node_id"] = node_ids[3, 1 : n - 1]
+    shapes["geometry"] = gpd.points_from_xy(shapes["shape_pt_lon"], shapes["shape_pt_lat"])
+    inputs = (grid_roadway_net(n), pairs_gdf, feed_tables)
+
+    routed = _routed_shapes(inputs)
+    assert set(node_ids[3, 1 : n - 1]) <= set(routed["shape_model_node_id"])
+    assert routed["leg_off_route_distance"].dropna().tolist() == [0.0]
+
+    # without it, the leg stays on the shortest path along row 0 and the QA column shows it
+    routed = _routed_shapes(inputs, monkeypatch, shape_guided=False)
+    assert set(routed["shape_model_node_id"]) == set(node_ids[0])
+    assert routed["leg_off_route_distance"].dropna().iloc[0] > 0
