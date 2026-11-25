@@ -15,6 +15,9 @@
 ::: network_wrangler.models.gtfs.gtfs
     options:
         heading_level: 3
+::: network_wrangler.models.gtfs.converters
+    options:
+        heading_level: 3
 
 ## Feed
 
