@@ -186,10 +186,10 @@ The connector selection algorithm divides the 360° bearing circle around each c
 
 **Step 5: Prepare GTFS transit data**
 
-Load the GTFS feed and filter it to the target service date and geography using [`load_feed_from_path()`](api_transit.md#network_wrangler.transit.feed.io.load_feed_from_path):
+Load the GTFS feed and filter it to the target service date and geography using [`load_feed_from_path()`](api_transit.md#network_wrangler.transit.io.load_feed_from_path):
 
 ```python
-from network_wrangler.transit.feed.io import load_feed_from_path
+from network_wrangler.transit.io import load_feed_from_path
 
 gtfs_feed = load_feed_from_path(
     input_gtfs_path,
@@ -201,10 +201,10 @@ Additional cleanup — dropping irrelevant agencies, filtering stops to the stud
 
 **Step 6: Create TransitNetwork**
 
-Conflate transit stops to roadway nodes and create access links, converting the GTFS-flavored feed to a wrangler-flavored [`TransitNetwork`](api.md#network_wrangler.transit.network.TransitNetwork):
+Conflate transit stops to roadway nodes, route bus shapes through the roadway network, and create access links, converting the GTFS-flavored feed to a wrangler-flavored [`TransitNetwork`](api.md#network_wrangler.transit.network.TransitNetwork) using [`create_feed_from_gtfs_model()`](api_transit.md#network_wrangler.utils.transit.create_feed_from_gtfs_model):
 
 ```python
-from network_wrangler.transit.feed.io import create_feed_from_gtfs_model
+from network_wrangler.utils.transit import create_feed_from_gtfs_model
 
 feed = create_feed_from_gtfs_model(
     gtfs_feed, road_net,
@@ -215,6 +215,18 @@ feed = create_feed_from_gtfs_model(
 )
 transit_net = nw.load_transit(feed)
 ```
+
+??? info "How `create_feed_from_gtfs_model()` matches stops and routes bus shapes"
+
+    ::: network_wrangler.utils.transit.create_feed_from_gtfs_model
+        options:
+            show_root_heading: false
+            show_root_toc_entry: false
+            show_signature: false
+            show_source: false
+            show_docstring_parameters: false
+            show_docstring_returns: false
+            show_docstring_raises: false
 
 **Write to files**
 

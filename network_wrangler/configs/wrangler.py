@@ -215,11 +215,34 @@ class TransitConfig(ConfigItem):
             [`assess_stop_name_roadway_compatibility()`][network_wrangler.utils.transit.assess_stop_name_roadway_compatibility].
         SHAPE_DISTANCE_TOLERANCE: Maximum ratio of path distance to shortest distance in
             shape-aware routing. 1.10 means paths up to 110% of shortest distance are considered.
+            Only applies to legs that cannot be routed along their shape.
             Used in [`route_shapes_between_stops()`][network_wrangler.utils.transit.route_shapes_between_stops]
             and [`find_shape_aware_shortest_path()`][network_wrangler.utils.transit.find_shape_aware_shortest_path].
         MAX_SHAPE_CANDIDATE_PATHS: Maximum number of candidate paths to evaluate when doing
             shape-aware routing. Used in
             [`find_shape_aware_shortest_path()`][network_wrangler.utils.transit.find_shape_aware_shortest_path].
+        SHAPE_CORRIDOR_FEET: Bus legs are routed on roadway nodes within this distance of the
+            original GTFS shape, when the local CRS is in feet. Used in
+            [`find_shape_guided_path()`][network_wrangler.utils.transit.find_shape_guided_path].
+            Legs routed within it get leg_routing_method `shape_guided`, and legs that need a
+            wider corridor get `shape_guided_widened`; see
+            [`route_shapes_between_stops()`][network_wrangler.utils.transit.route_shapes_between_stops].
+        SHAPE_CORRIDOR_METERS: As SHAPE_CORRIDOR_FEET, when the local CRS is in meters.
+        MAX_SHAPE_CORRIDOR_FEET: If the corridor holds no path between two stops it is doubled
+            until it would exceed this width, when the local CRS is in feet. After that the
+            leg is routed by
+            [`find_shape_aware_shortest_path()`][network_wrangler.utils.transit.find_shape_aware_shortest_path].
+        MAX_SHAPE_CORRIDOR_METERS: As MAX_SHAPE_CORRIDOR_FEET, when the local CRS is in meters.
+        SHAPE_GUIDE_DISTANCE_FEET: Within the corridor, a link this far from the original shape
+            costs twice its distance, a link twice as far costs three times, and so on, when
+            the local CRS is in feet. Smaller values hold the path closer to the shape.
+        SHAPE_GUIDE_DISTANCE_METERS: As SHAPE_GUIDE_DISTANCE_FEET, when the local CRS is in
+            meters.
+        OFF_ROUTE_DISTANCE_FEET: A point of the original GTFS shape farther than this from the
+            routed path counts as off-route, when the local CRS is in feet. Used for the
+            `leg_off_route_distance` QA column written by
+            [`route_shapes_between_stops()`][network_wrangler.utils.transit.route_shapes_between_stops].
+        OFF_ROUTE_DISTANCE_METERS: As OFF_ROUTE_DISTANCE_FEET, when the local CRS is in meters.
         NEAREST_K_SHAPES_TO_STOPS: Number of nearest shape points to check for each stop.
         FIRST_LAST_SHAPE_STOP_IDX: For loops, the first stop must match one of the first
             FIRST_LAST_SHAPE_STOP_IDX shapes, and the last stop must match one of the last
@@ -236,6 +259,14 @@ class TransitConfig(ConfigItem):
     MIN_SUBSTRING_MATCH_LENGTH: int = 3
     SHAPE_DISTANCE_TOLERANCE: float = 1.10
     MAX_SHAPE_CANDIDATE_PATHS: int = 20
+    SHAPE_CORRIDOR_FEET: float = 500.0
+    SHAPE_CORRIDOR_METERS: float = 150.0
+    MAX_SHAPE_CORRIDOR_FEET: float = 4000.0
+    MAX_SHAPE_CORRIDOR_METERS: float = 1200.0
+    SHAPE_GUIDE_DISTANCE_FEET: float = 100.0
+    SHAPE_GUIDE_DISTANCE_METERS: float = 30.0
+    OFF_ROUTE_DISTANCE_FEET: float = 500.0
+    OFF_ROUTE_DISTANCE_METERS: float = 150.0
     NEAREST_K_SHAPES_TO_STOPS: int = 20
     FIRST_LAST_SHAPE_STOP_IDX: int = 10
     MAX_DISTANCE_STOP_FEET: float = 528.0  # 0.10 * 5280 FEET_PER_MILE
